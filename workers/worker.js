@@ -4,7 +4,7 @@
 // （需给 Worker/Pages 绑定一个 KV 命名空间，变量名 SUB_KV）；未绑 KV 时自动降级为「链接按天失效」。
 // 可选环境变量 GEN_KEY：设置后，生成新链接需输入管理口令（防他人乱点作废你的链接）。
 // 部署见 README（Workers 粘贴 / Pages 上传 _worker.js）。
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const MEM_TTL_MS = 5 * 60 * 1000;      // 内存聚合缓存
 const EDGE_TTL = 600;                  // 边缘缓存秒数（订阅与状态接口）
 const FETCH_TIMEOUT_MS = 12000;
@@ -706,12 +706,67 @@ function nodeKey(link) {
   } catch { return link.split('#')[0]; }
 }
 
+// ---------- 输出前校验清洗（防单个坏节点拖垮整份订阅） ----------
+// mihomo/Clash 对整份配置严格校验：某个节点的 base64 字段不合法（如 ss 2022-blake3 的 PSK、
+// reality 公钥）会报「illegal base64 data」并拒绝整份订阅。输出前逐个校验：
+// 能规范化的（base64url→标准、补填充）规范化后保留，不能的直接剔除该节点。
+function b64ToBytes(s) {
+  try {
+    let t = String(s).replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    while (t.length % 4) t += '=';
+    const bin = atob(t);
+    return Uint8Array.from(bin, c => c.charCodeAt(0));
+  } catch { return null; }
+}
+function b64StdEncode(bytes) {
+  let bin = '';
+  bytes.forEach(b => bin += String.fromCharCode(b));
+  return btoa(bin);
+}
+const SS_CIPHERS = new Set([
+  'none',
+  'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305', 'xchacha20-ietf-poly1305',
+  'aes-128-cfb', 'aes-192-cfb', 'aes-256-cfb', 'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr',
+  'chacha20', 'chacha20-ietf', 'xchacha20', 'rc4-md5', 'aes-128-gcm-siv', 'aes-256-gcm-siv',
+  '2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305',
+]);
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+function sanitizeProxy(p) {
+  if (!p || !p.server || !p.port) return null;
+  const type = String(p.type || '').toLowerCase();
+  if (type === 'ss') {
+    const cipher = String(p.cipher || '').toLowerCase();
+    if (!SS_CIPHERS.has(cipher)) return null;
+    p.cipher = cipher;
+    if (cipher.startsWith('2022-blake3')) {
+      const need = cipher.includes('aes-128') ? 16 : 32;
+      const fixed = [];
+      for (const part of String(p.password || '').split(':')) {
+        const bytes = b64ToBytes(part);
+        if (!bytes || bytes.length !== need) return null;
+        fixed.push(b64StdEncode(bytes));
+      }
+      p.password = fixed.join(':');
+    }
+  }
+  if ((type === 'vless' || type === 'vmess' || type === 'tuic') && !UUID_RE.test(String(p.uuid || ''))) return null;
+  const ro = p['reality-opts'];
+  if (ro && ro['public-key']) {
+    const bytes = b64ToBytes(ro['public-key']);
+    if (!bytes || bytes.length !== 32) return null;
+    ro['public-key'] = b64StdEncode(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const sid = String(ro['short-id'] || '');
+    if (sid && !(/^[0-9a-fA-F]+$/.test(sid) && sid.length % 2 === 0 && sid.length <= 16)) delete ro['short-id'];
+  }
+  return p;
+}
+
 // ---------- 抓取与聚合 ----------
 function buildProxiesFromLinks(links, cap) {
   const nameSet = new Set(), proxies = [];
   for (const link of links) {
     if (proxies.length >= cap) break;
-    const p = linkToProxy(link);
+    const p = sanitizeProxy(linkToProxy(link));
     if (!p) continue;
     p.name = String(p.name || (p.type + '-' + p.server + '-' + p.port)).replace(/[\r\n]+/g, ' ').slice(0, 80);
     let n = p.name, k = 2;
