@@ -4,7 +4,7 @@
 // （需给 Worker/Pages 绑定一个 KV 命名空间，变量名 SUB_KV）；未绑 KV 时自动降级为「链接按天失效」。
 // 可选环境变量 GEN_KEY：设置后，生成新链接需输入管理口令（防他人乱点作废你的链接）。
 // 部署见 README（Workers 粘贴 / Pages 上传 _worker.js）。
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const MEM_TTL_MS = 5 * 60 * 1000;      // 内存聚合缓存
 const EDGE_TTL = 600;                  // 边缘缓存秒数（订阅与状态接口）
 const FETCH_TIMEOUT_MS = 12000;
@@ -399,7 +399,7 @@ function linkToProxy(link) {
     }
     if (type === 'hysteria') {
       const p = { name, type: 'hysteria', server, port, udp: true };
-      if (sp.get('auth')) p.auth = sp.get('auth');
+      if (sp.get('auth')) p['auth-str'] = sp.get('auth');
       if (sp.get('peer')) p.sni = sp.get('peer');
       if (sp.get('insecure') === '1') p['skip-cert-verify'] = true;
       if (sp.get('upmbps')) p.up = parseInt(sp.get('upmbps')) || sp.get('upmbps');
@@ -635,7 +635,8 @@ function proxyToSingbox(p) {
       }
       case 'hysteria': {
         const o = { type: 'hysteria', ...base, up_mbps: parseInt(p.up) || 10, down_mbps: parseInt(p.down) || 50 };
-        if (p.auth) o.auth_str = String(p.auth);
+        const _auth = p['auth-str'] || p.auth;
+        if (_auth) o.auth_str = String(_auth);
         if (p.obfs) o.obfs = String(p.obfs);
         o.tls = sbTlsFrom(p, p.sni);
         return cleanObj(o);
@@ -733,6 +734,8 @@ const SS_CIPHERS = new Set([
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 function sanitizeProxy(p) {
   if (!p || !p.server || !p.port) return null;
+  const srv = String(p.server);
+  if (srv === '0.0.0.0' || srv.startsWith('127.')) return null; // 回环/未指定地址对订阅用户无用，直接剔除
   const type = String(p.type || '').toLowerCase();
   if (type === 'ss') {
     const cipher = String(p.cipher || '').toLowerCase();
